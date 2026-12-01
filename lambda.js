@@ -1,7 +1,7 @@
 import getLogger from './lib/getLogger.js'
 import finish from './lib/finish.js'
 import extract from './lib/extract.js'
-import getLogs, { compileDropRules } from './lib/getLogs.js'
+import getLogs, { compileDropRules, isRoutineReport } from './lib/getLogs.js'
 import { existsSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
@@ -17,6 +17,8 @@ if (process.env.DROP && process.env.DROP.length > 0) {
     console.error(`DROP is not valid, nothing is dropped: ${e.message}`)
   }
 }
+// function names whose REPORT lines are shipped only when they say something (isRoutineReport)
+const notableReportsOnly = (process.env.NOTABLE_REPORTS_ONLY || '').split(',').map((name) => name.trim()).filter(Boolean)
 
 export const handler = async (event) => {
   const logger = getLogger({
@@ -36,6 +38,8 @@ export const handler = async (event) => {
       if (ret && typeof ret.then === 'function') await ret
     }
   } catch (e) {}
-  logs.forEach((log) => logger.log(log))
+  // only now: the custom log handler has seen every REPORT line
+  const toShip = notableReportsOnly.length > 0 ? logs.filter((log) => !isRoutineReport(log, notableReportsOnly)) : logs
+  toShip.forEach((log) => logger.log(log))
   return finish(logger)
 }

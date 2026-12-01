@@ -37,6 +37,11 @@
       "Type": "String",
       "Default": "",
       "Description": "JSON list of non-empty rules; a log record matching every field of one rule is not shipped. Values compare as strings; a value starting and ending with '/' is a regex ('/pattern/flags'), keep it anchored and simple. An invalid list drops nothing."
+    },
+    "NotableReportsOnly": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Comma-separated function names whose Lambda REPORT lines are shipped only with a status, a cold start, a slow run or memory near the limit. Empty ships every REPORT line."
     }
   },
   "Resources": {
@@ -76,6 +81,9 @@
             },
             "DROP": {
               "Fn::Sub": "${Drop}"
+            },
+            "NOTABLE_REPORTS_ONLY": {
+              "Fn::Sub": "${NotableReportsOnly}"
             }
           }
         }

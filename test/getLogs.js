@@ -1,6 +1,6 @@
 /* eslint-disable @stylistic/no-tabs */
 import should from 'should'
-import getLogs, { matchesRule, compileDropRules, REPORT } from '../lib/getLogs.js'
+import getLogs, { matchesRule, compileDropRules, isRoutineReport, NOTABLE_REPORT, REPORT } from '../lib/getLogs.js'
 
 describe('getLogs', () => {
   const testEvent = {
@@ -657,14 +657,21 @@ describe('getLogs', () => {
 
     it('tags a real REPORT line, the name from the log group', () => {
       const [log] = getLogs(event('/aws/lambda/my-function', line))
-      should(log[REPORT]).eql({ functionName: 'my-function', memorySize: 1408, maxMemoryUsed: 1402 })
+      should(log[REPORT]).eql({ functionName: 'my-function', memorySize: 1408, maxMemoryUsed: 1402, durationMs: 66538.52, cold: true, status: null })
       should({ ...log }[REPORT]).be.undefined()
       should(Object.assign({}, log)[REPORT]).be.undefined()
     })
 
     it('reads the raw line, also with spaces and a shortened message', () => {
       const [log] = getLogs(event('/aws/lambda/my-function', 'REPORT RequestId: a1d3049c-3185-4852-8b45-aec8f2d4107d Duration: 2888.47 ms Billed Duration: 2900 ms Memory Size: 192 MB Max Memory Used: 98 MB Init Duration: 474.27 ms\nXRAY TraceId: 1-5d77b095-7b10875864d08196cbad28d6 SegmentId: 3fd69a1119839b2c Sampled: false'), { reduceReport: true })
-      should(log[REPORT]).eql({ functionName: 'my-function', memorySize: 192, maxMemoryUsed: 98 })
+      should(log[REPORT]).eql({ functionName: 'my-function', memorySize: 192, maxMemoryUsed: 98, durationMs: 2888.47, cold: true, status: null })
+    })
+
+    it('reads a status, and a cold start whatever the trace shifts', () => {
+      const tagOf = (message) => getLogs(event('/aws/lambda/my-function', message), { reduceReport: true })[0][REPORT]
+      should(tagOf('REPORT RequestId: a1d3049c-3185-4852-8b45-aec8f2d4107d\tDuration: 30000.00 ms\tBilled Duration: 30000 ms\tMemory Size: 1024 MB\tMax Memory Used: 210 MB\tStatus: timeout')).eql({ functionName: 'my-function', memorySize: 1024, maxMemoryUsed: 210, durationMs: 30000, cold: false, status: 'timeout' })
+      const traced = tagOf('REPORT RequestId: a1d3049c-3185-4852-8b45-aec8f2d4107d\tDuration: 12.50 ms\tBilled Duration: 13 ms\tMemory Size: 1024 MB\tMax Memory Used: 98 MB\tInit Duration: 474.27 ms\t\nXRAY TraceId: 1-5d77b095-7b10875864d08196cbad28d6\tSegmentId: 3fd69a1119839b2c\tSampled: true')
+      should(traced).have.properties({ durationMs: 12.5, cold: true, status: null })
     })
 
     it('never tags a JSON line that imitates one', () => {
@@ -677,6 +684,82 @@ describe('getLogs', () => {
     it('never tags a line outside a Lambda log group or a logged REPORT text', () => {
       should(getLogs(event('my-group', line))[0][REPORT]).be.undefined()
       should(getLogs(event('/aws/lambda/my-function', `2019-04-05T13:30:48.634Z\t00dc790e-2a09-4d3d-97f9-8d7d81dd231f\tINFO\t${line}`))[0][REPORT]).be.undefined()
+    })
+  })
+
+  // NOTABLE_REPORTS_ONLY: a REPORT line of a named function ships only when it says something
+  describe('routine REPORT lines', () => {
+    const names = ['my-api', 'my-app']
+    const report = ({ duration = '12.34', used = 150, size = 1024, tail = '' } = {}) =>
+      `REPORT RequestId: 00000000-0000-4000-8000-000000000003\tDuration: ${duration} ms\tBilled Duration: 13 ms\tMemory Size: ${size} MB\tMax Memory Used: ${used} MB${tail}`
+    const routine = (message, logGroup = '/aws/lambda/my-api') =>
+      isRoutineReport(getLogs({ logGroup, logStream: 's', logEvents: [{ timestamp: 1484275477103, message }] }, { reduceReport: true })[0], names)
+
+    it('marks a fast, warm, memory-light run of a named function as routine', () => {
+      should(routine(report())).be.true()
+      should(routine(report(), '/aws/lambda/my-app')).be.true()
+      should(routine(report({ duration: String(NOTABLE_REPORT.minDurationMs - 0.01) }))).be.true()
+    })
+
+    it('keeps a status, a cold start, a slow run and memory near the limit', () => {
+      should(routine(report({ tail: '\tStatus: timeout' }))).be.false()
+      should(routine(report({ tail: '\tInit Duration: 474.27 ms' }))).be.false()
+      should(routine(report({ duration: String(NOTABLE_REPORT.minDurationMs) }))).be.false()
+      should(routine(report({ used: 768 }))).be.false()
+      should(routine(report({ used: 767 }))).be.true()
+    })
+
+    it('keeps every line of other functions, other lines, and a JSON line imitating a REPORT', () => {
+      should(routine(report(), '/aws/lambda/my-api-authorizer')).be.false()
+      should(routine(report(), 'my-api')).be.false()
+      should(routine('2026-11-30T10:00:00.000Z\t00000000-0000-4000-8000-000000000003\tINFO\tsaved')).be.false()
+      should(routine(JSON.stringify({ message: report(), duration: 1, memorySize: 1024, maxMemoryUsed: 1 }))).be.false()
+      should(isRoutineReport({ message: 'memory raised to 1152 MB' }, names)).be.false()
+    })
+
+    it('keeps everything without names', () => {
+      const [log] = getLogs({ logGroup: '/aws/lambda/my-api', logStream: 's', logEvents: [{ timestamp: 1484275477103, message: report() }] })
+      should(isRoutineReport(log, [])).be.false()
+    })
+  })
+
+  // rule shapes in use: a message prefix of text lines, with an optional '<env> | ' prefix and an
+  // escaped '|', and a route split by level, so only one kind of warning goes with it
+  describe('drop rules on text and JSON lines', () => {
+    const drop = compileDropRules([
+      { functionName: '/^my-worker(-heavy)?$/', level: 'INFO', message: '/^(prod \\| )?(skipping |published |deleted )/' },
+      { functionName: 'my-api', level: 'INFO', method: 'POST', url: '/^\\/ping\\//' },
+      { functionName: 'my-api', level: 'WARN', method: 'POST', url: '/^\\/ping\\//', warningType: 'AuthorizationError' }
+    ])
+    const at = '2026-11-30T10:00:00.000Z\t00000000-0000-4000-8000-000000000001'
+    const shipped = (fn, line) => getLogs({ logGroup: `/aws/lambda/${fn}`, logStream: 's', logEvents: [{ timestamp: 1793445937385, message: `${at}\t${line}` }] }, { drop }).length === 1
+    const pid = '00000000-0000-4000-8000-000000000002'
+
+    it('drops the matching text lines, with or without the env prefix', () => {
+      should(shipped('my-worker', `INFO\tskipping ${pid}/latest/de/common, not newer`)).be.false()
+      should(shipped('my-worker', `INFO\tpublished ${pid}/latest/de/common (12 keys)`)).be.false()
+      should(shipped('my-worker-heavy', `INFO\tpublished (non-public) ${pid}/latest/de/common`)).be.false()
+      should(shipped('my-worker', 'INFO\tprod | deleted 3 keys (in de/common) in 12ms')).be.false()
+    })
+
+    it('keeps errors, other lines and other functions', () => {
+      should(shipped('my-worker', `ERROR\tpublished ${pid}/latest/de/common failed`)).be.true()
+      should(shipped('my-worker', 'INFO\tprod | published')).be.true()
+      should(shipped('my-worker', JSON.stringify({ message: 'prod | received event namespaceUpdated', event: 'namespaceUpdated' }))).be.true()
+      should(shipped('my-worker-light', `INFO\tpublished ${pid}/latest/de/common (12 keys)`)).be.true()
+      should(shipped('my-api', `INFO\tpublished ${pid}/latest/de/common (12 keys)`)).be.true()
+    })
+
+    it('drops a route\'s request log and its 401, keeps its other warnings, its errors and other routes', () => {
+      const called = (method, url) => JSON.stringify({ message: `prod | --> called ${method} ${url}`, url, method, projectId: pid })
+      const warning = (warningType) => JSON.stringify({ message: `${warningType}: refused`, url: `/ping/${pid}/latest/de`, method: 'POST', warningType, warningMessage: 'refused' })
+      should(shipped('my-api', `INFO\t${called('POST', `/ping/${pid}/latest/de`)}`)).be.false()
+      should(shipped('my-api', `WARN\t${JSON.stringify({ message: `Unauthorized: ApiKey xxx*****-*** not authorized for project ${pid}!`, url: `/ping/${pid}/latest/de`, method: 'POST', warningType: 'AuthorizationError', warningMessage: 'Unauthorized' })}`)).be.false()
+      should(shipped('my-api', `WARN\t${warning('ValidationError')}`)).be.true()
+      should(shipped('my-api', `WARN\t${warning('ThrottlingError')}`)).be.true()
+      should(shipped('my-api', `ERROR\t${JSON.stringify({ message: 'boom', url: `/ping/${pid}/latest/de`, method: 'POST', errorMessage: 'boom' })}`)).be.true()
+      should(shipped('my-api', `INFO\t${called('POST', `/missing/${pid}/latest/de/common`)}`)).be.true()
+      should(shipped('my-api', `INFO\t${called('GET', `/ping/${pid}`)}`)).be.true()
     })
   })
 })
